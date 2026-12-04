@@ -114,6 +114,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     keyboardView = KeyboardView(layout: layout)
     keyboardView.delegate = self
     keyboardView.clipsToBounds = false
+    keyboardView.swipingEnabled = !decoders.isEmpty
     bar.onPick = { [weak self] word, slot in
       guard let self else { return }
       let emoji = engine.emojiSuggestion == word
@@ -147,10 +148,14 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     h.priority = .defaultHigh
     heightConstraint = h
     barHeightConstraint = bar.heightAnchor.constraint(equalToConstant: SuggestionBar.height)
-    let kh = keyboardView.heightAnchor.constraint(equalToConstant: layout.height)
+    let kh = keyboardView.heightAnchor.constraint(greaterThanOrEqualToConstant: layout.height)
+    kh.priority = .defaultHigh
     keysHeightConstraint = kh
+    // extend keyboardView to the bottom of view if iOS allocates extra height, so taps below the bottom row still hit keys
+    let kb = keyboardView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+    kb.priority = UILayoutPriority(749)
     NSLayoutConstraint.activate([
-      h, kh,
+      h, kh, kb,
       bar.topAnchor.constraint(equalTo: view.topAnchor),
       bar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
       bar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -211,17 +216,35 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     setUpLocalDictation()
   }
 
-  /// iOS holds back touches within about 30 pt of the screen's left and right edges while its own edge gestures
-  /// decide whether a swipe is starting, so q, a, p, l, delete and 123 act late: a debug log from an iPhone 17 Pro
-  /// (build 123) has delete acting 96 ms after the touch there against 19 ms elsewhere, and character keys 38 ms
-  /// after the lift against 20 ms. The recognisers that hold the touches sit on the keyboard's window; told not
-  /// to delay them, they still recognise their own swipes. The log's `edge-gates` line says how many there were
-  /// (`recognisers` -1 or 0 means iOS holds the touches somewhere this process cannot reach), and kb_log_report.py's touch delivery
-  /// shows whether the delay went.
+  /// iOS holds back touches within about 30 pt of the screen's left, right and bottom edges while its own
+  /// system gesture gates decide whether an edge swipe is starting, so edge keys act late or lose their lift.
+  /// Both `delaysTouchesBegan` and `delaysTouchesEnded` sit on recognisers attached to the window / ancestors;
+  /// turning both off delivers touch-down and touch-up right away while letting system edge swipes still work.
   private func releaseEdgeTouches() {
-    let gates = view.window?.gestureRecognizers?.filter(\.delaysTouchesBegan) ?? []
-    gates.forEach { $0.delaysTouchesBegan = false }
-    dlog("edge-gates", [.init("recognisers", .i(view.window?.gestureRecognizers?.count ?? -1)), .init("released", .i(gates.count))])
+    var seen = Set<ObjectIdentifier>()
+    var recognisers: [UIGestureRecognizer] = []
+    var current: UIView? = view.superview
+    while let container = current {
+      for r in container.gestureRecognizers ?? [] where seen.insert(ObjectIdentifier(r)).inserted {
+        recognisers.append(r)
+      }
+      current = container.superview
+    }
+    if let window = view.window {
+      for r in window.gestureRecognizers ?? [] where seen.insert(ObjectIdentifier(r)).inserted {
+        recognisers.append(r)
+      }
+    }
+    var releasedBegan = 0, releasedEnded = 0
+    for r in recognisers {
+      if r.delaysTouchesBegan { r.delaysTouchesBegan = false; releasedBegan += 1 }
+      if r.delaysTouchesEnded { r.delaysTouchesEnded = false; releasedEnded += 1 }
+    }
+    dlog("edge-gates", [
+      .init("recognisers", .i(view.window == nil ? -1 : recognisers.count)),
+      .init("released", .i(releasedBegan)),
+      .init("endedReleased", .i(releasedEnded)),
+    ])
   }
 
   /// The bar's note when a word kept on the keyboard goes into the v2t dictionary, which dictation spells from too.
@@ -229,6 +252,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
 
   override func viewDidDisappear(_ animated: Bool) {
     super.viewDidDisappear(animated)
+    keyboardView.cancelAllTouches()
     dictation.detach()
     panel.stopTimer()
     webCapture?.tearDown()
@@ -314,6 +338,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
       engine.replaceLayout(with: Suggester(lexicons: engine.suggester.lexicons, layout: layout))
       decoders = engine.suggester.lexicons.map { SwipeDecoder(lexicon: $0, layout: layout) }
     }
+    keyboardView.swipingEnabled = emojiSearch == nil && !decoders.isEmpty
     refresh()
   }
 
@@ -632,6 +657,14 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     decoder.languagePrior = engine.suggester.languagePrior  // the language last written in, as the bar's
     let t0 = CACurrentMediaTime()
     let epoch = inputEpoch, document = documentID
+    let unitWidth = Double(v.layout.unitWidth)
+    let fallbackPoint = trace.first
+    let fallbackKey = fallbackPoint.flatMap { v.layout.key(at: $0) }
+    let traceLength: Double = {
+      var total = 0.0
+      for i in 1..<max(1, trace.count) { total += Double(hypot(trace[i].x - trace[i - 1].x, trace[i].y - trace[i - 1].y)) }
+      return total
+    }()
     // the words before the swipe pick the language and promote the words that usually come next; the engine's
     // leave out a word still being typed, which the swipe ends, and keep a swiped one, which has no space yet
     let context = engine.context
@@ -645,13 +678,19 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
       let words = scored.map(\.word), ms = (CACurrentMediaTime() - d0) * 1000
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
-        let applies = !words.isEmpty && self.inputEpoch == epoch && self.emojiSearch == nil
+        let valid = self.inputEpoch == epoch && self.emojiSearch == nil
           && document != nil && self.documentID == document  // nil once the keyboard has closed
+        let applies = !words.isEmpty && valid
         if loggable { self.dlog("swipe", [.init("points", .i(trace.count)), .init("trace", .list(KeyboardDebugLog.sample(trace, limit: 48).map { .pt($0) })),
                             .init("candidates", .list(scored.map { .obj([.init("w", .s($0.word)), .init("s", .d($0.score))]) })),
                             .init("applied", .b(applies)), .init("decodeMs", .d(ms))], at: liftedAt) }
-        guard applies else { return }
-        self.edit("swipe-apply", lift: liftedAt) { $0.swipe(Array(words.prefix(4))) }
+        if applies {
+          self.edit("swipe-apply", lift: liftedAt) { $0.swipe(Array(words.prefix(4))) }
+        } else if words.isEmpty, valid, self.keyboardView.layout.page == .letters, traceLength < 1.3 * unitWidth,
+                  let key = fallbackKey, let text = key.output(shift: self.keyboardView.shift, manual: self.keyboardView.shiftManual) {
+          // a short rolling touch that entered swipe mode and matched no word falls back to its starting key
+          self.keyboardView(self.keyboardView, typed: text, at: fallbackPoint)
+        }
       }
     }
   }
@@ -677,7 +716,9 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     keyboardView.accessibilityElementsHidden = on
     bar.accessibilityElementsHidden = on
     // the panel is clear like the rest of the keyboard, so the keys and bar it covers are hidden
-    keyboardView.isHidden = on || !panel.isHidden
+    let hideKeys = on || !panel.isHidden
+    if hideKeys { keyboardView.cancelAllTouches() }
+    keyboardView.isHidden = hideKeys
     bar.isHidden = on || !panel.isHidden
     UIAccessibility.post(notification: .screenChanged, argument: on ? emojiPanel : nil)
   }
@@ -743,6 +784,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     ])
     emojiPanel?.isHidden = true
     bar.isHidden = true
+    keyboardView.swipingEnabled = false
     keyboardView.isHidden = false  // the keys come back to type the search
     if keyboardView.layout.page != .letters { relayout(page: .letters) }
     resizeBar()
@@ -755,6 +797,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     guard let s = emojiSearch else { return }
     s.removeFromSuperview()
     emojiSearch = nil
+    keyboardView.swipingEnabled = !decoders.isEmpty
     bar.isHidden = false
     resizeBar()
     applyTraits()  // a numbers field's page comes back, under the panel, once search no longer owns the keys
@@ -898,7 +941,9 @@ final class KeyboardViewController: UIInputViewController, KeyboardViewDelegate 
     keyboardView.accessibilityElementsHidden = visible || emoji
     bar.accessibilityElementsHidden = visible || emojiPanel != nil
     // the panel is clear like the rest of the keyboard, so the keys and bar it replaces are hidden
-    keyboardView.isHidden = visible || emoji
+    let hideKeys = visible || emoji
+    if hideKeys { keyboardView.cancelAllTouches() }
+    keyboardView.isHidden = hideKeys
     bar.isHidden = visible || emojiPanel != nil
     emojiPanel?.isHidden = visible || emojiSearch != nil  // the clear recording panel would show the emoji grid through it
     emojiSearch?.isHidden = visible

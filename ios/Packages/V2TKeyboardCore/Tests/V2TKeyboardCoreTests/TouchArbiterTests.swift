@@ -245,4 +245,83 @@ struct TouchArbiterTests {
     arbiter.cancelled(0)
     #expect(arbiter.ended(0, at: a.center, time: 0.1).isEmpty)
   }
+
+  @Test func aQuickRollingFirstTapDoesNotBecomeASwipe() {
+    var arbiter = TouchArbiter<Int>(unitWidth: layout.unitWidth)
+    let t = key("t")
+    arbiter.began(0, key: t, at: t.center, time: 0, canSwipe: true)
+    let end = CGPoint(x: t.center.x + 0.8 * layout.unitWidth, y: t.center.y)
+    let moveEvents = arbiter.moved(0, [(end, 0.035)])
+    #expect(moveEvents.isEmpty && arbiter.mode(of: 0) == .tap)
+    #expect(arbiter.ended(0, at: end, time: 0.04) == [.tapped(t, at: end, touch: 0)])
+  }
+
+  @Test func aFastMultiKeyFlickStillSwipesEvenUnderFiftyMilliseconds() {
+    var arbiter = TouchArbiter<Int>(unitWidth: layout.unitWidth)
+    let t = key("t")
+    let o = key("o")
+    arbiter.began(0, key: t, at: t.center, time: 0, canSwipe: true)
+    let moveEvents = arbiter.moved(0, [(o.center, 0.035)])
+    #expect(moveEvents == [.swipeStarted(touch: 0)] && arbiter.mode(of: 0) == .swiping)
+  }
+
+  @Test func aShortSwipeStillWorksRightAfterShiftDeleteOrABriefPause() {
+    var arbiter = TouchArbiter<Int>(unitWidth: layout.unitWidth)
+    let shift = layout.keys.first { $0.action == .shift }!
+    let del = layout.keys.first { $0.action == .delete }!
+    let w = key("w"), e = key("e")
+
+    // tap Shift, then immediately swipe "we"
+    arbiter.began(0, key: shift, at: shift.center, time: 0, canSwipe: false)
+    _ = arbiter.ended(0, at: shift.center, time: 0.06)
+    arbiter.began(1, key: w, at: w.center, time: 0.15, canSwipe: true)
+    #expect(arbiter.moved(1, [(e.center, 0.27)]) == [.swipeStarted(touch: 1)])
+    _ = arbiter.ended(1, at: e.center, time: 0.28)
+
+    // tap Delete, then immediately swipe "we"
+    arbiter.began(2, key: del, at: del.center, time: 1.0, canSwipe: false)
+    _ = arbiter.ended(2, at: del.center, time: 1.06)
+    arbiter.began(3, key: w, at: w.center, time: 1.15, canSwipe: true)
+    #expect(arbiter.moved(3, [(e.center, 1.27)]) == [.swipeStarted(touch: 3)])
+    _ = arbiter.ended(3, at: e.center, time: 1.28)
+
+    // tap a letter, pause 400 ms (> 350 ms window), then swipe "we"
+    arbiter.began(4, key: key("a"), at: key("a").center, time: 2.0, canSwipe: true)
+    _ = arbiter.ended(4, at: key("a").center, time: 2.06)
+    arbiter.began(5, key: w, at: w.center, time: 2.46, canSwipe: true)
+    #expect(arbiter.moved(5, [(e.center, 2.58)]) == [.swipeStarted(touch: 5)])
+  }
+
+  @Test func aSecondFingerRescuesAShortPrematureSwipeIntoTwoTaps() {
+    var arbiter = TouchArbiter<Int>(unitWidth: layout.unitWidth)
+    let t = key("t"), h = key("h")
+    let rolled = CGPoint(x: t.center.x + 0.8 * layout.unitWidth, y: t.center.y)
+    arbiter.began(0, key: t, at: t.center, time: 0, canSwipe: true)
+    _ = arbiter.moved(0, [(rolled, 0.08)])
+    #expect(arbiter.mode(of: 0) == .swiping && arbiter.isSwiping)
+    arbiter.began(1, key: h, at: h.center, time: 0.09, canSwipe: true)
+    #expect(arbiter.mode(of: 0) == .tap && !arbiter.isSwiping)
+    #expect(arbiter.ended(1, at: h.center, time: 0.13) == [.tapped(t, at: rolled, touch: 0), .tapped(h, at: h.center, touch: 1)])
+    #expect(arbiter.ended(0, at: rolled, time: 0.15).isEmpty)
+  }
+
+  @Test func aSecondFingerDoesNotCancelACommittedLongSwipe() {
+    var arbiter = TouchArbiter<Int>(unitWidth: layout.unitWidth)
+    let t = key("t"), h = key("h")
+    let far = CGPoint(x: t.center.x + 2.5 * layout.unitWidth, y: t.center.y)
+    arbiter.began(0, key: t, at: t.center, time: 0, canSwipe: true)
+    _ = arbiter.moved(0, [(far, 0.2)])
+    #expect(arbiter.mode(of: 0) == .swiping)
+    arbiter.began(1, key: h, at: h.center, time: 0.25, canSwipe: true)
+    #expect(arbiter.mode(of: 0) == .swiping && arbiter.isSwiping)
+  }
+
+  @Test func cancelAllClearsActiveTracks() {
+    var arbiter = TouchArbiter<Int>(unitWidth: layout.unitWidth)
+    let t = key("t")
+    arbiter.began(0, key: t, at: t.center, time: 0, canSwipe: true)
+    #expect(!arbiter.isEmpty)
+    arbiter.cancelAll()
+    #expect(arbiter.isEmpty && !arbiter.isSwiping)
+  }
 }

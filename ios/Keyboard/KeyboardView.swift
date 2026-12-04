@@ -21,6 +21,11 @@ final class KeyboardView: UIView {
   /// The user tapped shift (rather than a sentence start): number keys show and type their second marks.
   var shiftManual = false { didSet { if shiftManual != oldValue { relabel() } } }
   var returnLabel = "return" { didSet { if returnLabel != oldValue { relabel() } } }
+  /// Disabled while emoji search owns the keys (or when no swipe decoders are loaded) so rolling taps never
+  /// enter `.swiping` and get dropped.
+  var swipingEnabled = true {
+    didSet { if !swipingEnabled { arbiter.stopSwipes(); clearTrail() } }
+  }
   /// The debug log (#162), when it is on: every finger's landing, lift and the arbiter's verdict.
   var debugLog: KeyboardDebugLog?
   /// Numbers the fingers in the debug log.
@@ -87,8 +92,25 @@ final class KeyboardView: UIView {
     rebuild()
   }
 
+  /// Clears every active finger and timer when the key view hides or disappears so no stale touch stays stuck.
+  func cancelAllTouches() {
+    guard !tracks.isEmpty || !arbiter.isEmpty else { return }
+    let active = tracks
+    tracks.removeAll()
+    var hadTrackpad = false
+    for (id, track) in active {
+      release(track, id)
+      if track.trackpad { hadTrackpad = true }
+    }
+    if hadTrackpad { setTrackpad(false) }
+    hidePreview()
+    clearTrail()
+    arbiter.cancelAll()
+  }
+
   override func traitCollectionDidChange(_ previous: UITraitCollection?) {
     super.traitCollectionDidChange(previous)
+    guard traitCollection.hasDifferentColorAppearance(comparedTo: previous) || traitCollection.displayScale != previous?.displayScale else { return }
     rebuild()
   }
 
@@ -178,6 +200,9 @@ final class KeyboardView: UIView {
   }
 
   private func relabel() {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
     for k in layout.keys {
       guard let t = labelLayers[k.id] else { continue }
       let (text, size) = label(for: k)
@@ -297,6 +322,7 @@ final class KeyboardView: UIView {
       let track = Track(key: key)
       tracks[id] = track
       arbiter.began(id, key: key, at: p, time: touch.timestamp, canSwipe: canSwipe(key))
+      if !arbiter.isSwiping { clearTrail() }
       if let log = debugLog, log.isOn {
         touchCount += 1
         track.number = touchCount
@@ -330,7 +356,7 @@ final class KeyboardView: UIView {
     }
   }
 
-  private func canSwipe(_ key: Key) -> Bool { key.startsSwipe && layout.page == .letters }
+  private func canSwipe(_ key: Key) -> Bool { swipingEnabled && key.startsSwipe && layout.page == .letters }
 
   /// A character key's balloon (the iPhone) or darkened key (Apple's iPad keyboard), and its long-press timer.
   private func press(_ track: Track, _ id: ObjectIdentifier) {

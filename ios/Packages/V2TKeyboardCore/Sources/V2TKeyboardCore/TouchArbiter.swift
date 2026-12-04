@@ -51,12 +51,21 @@ public struct TouchArbiter<ID: Hashable> {
     var holdTypes = false
     /// Went a swipe's distance from where it landed at some point: never a long press after that.
     var travelled = false
+    /// Greatest distance reached from `start`, used to rescue a short accidental swipe when a second finger lands.
+    var maxTravel: CGFloat = 0
   }
 
   /// One key's width, the unit of every distance.
   public var unitWidth: CGFloat
   /// Distance a finger travels before it becomes a swipe, in key widths.
   public static var swipeDistance: CGFloat { 0.7 }
+  /// Minimum time a finger must stay down before a short post-pause slide counts as a swipe.
+  /// Keeps quick thumb rolls on a single tap from entering `.swiping` and getting dropped, while
+  /// fast multi-key flicks past `swipeCommitDistance` still start as soon as `fastTypingTime.to` (20 ms).
+  static var minSwipeTime: TimeInterval { 0.05 }
+  /// Distance (in key widths) at which a swipe is committed: past this a fast post-pause flick starts
+  /// immediately (>= 20 ms), and a stray second finger will not revert the swipe back to a tap.
+  static var swipeCommitDistance: CGFloat { 1.5 }
   static var fastTypingWindow: TimeInterval { 0.35 }
   static var fastTypingDecay: TimeInterval { 0.45 }
   static var fastTypingDistance: CGFloat { 6 }
@@ -70,10 +79,18 @@ public struct TouchArbiter<ID: Hashable> {
   public func mode(of id: ID) -> Mode? { tracks.first { $0.id == id }?.mode }
   public func points(of id: ID) -> [CGPoint] { tracks.first { $0.id == id }?.points ?? [] }
   public var isEmpty: Bool { tracks.isEmpty }
+  public var isSwiping: Bool { tracks.contains { $0.mode == .swiping } }
 
   /// A finger landed on `key`. `canSwipe`: a letter key on the letters page.
   public mutating func began(_ id: ID, key: Key, at p: CGPoint, time: TimeInterval, canSwipe: Bool) {
     tracks.removeAll { $0.id == id }
+    // a second finger landing while the first only barely crossed the swipe threshold is two-thumb typing,
+    // not a glide word: revert it to a tap so rollover types it in landing order instead of dropping it
+    let commit = Self.swipeCommitDistance * unitWidth
+    for i in tracks.indices where tracks[i].mode == .swiping && tracks[i].maxTravel < commit {
+      tracks[i].mode = .tap
+      tracks[i].canSwipe = false
+    }
     let releasable = key.isCharacter || key.action == .space
     // kept in landing order, which rollover types in, even when UIKit hands over two touches at once
     let at = tracks.firstIndex { $0.began > time } ?? tracks.endIndex
@@ -88,7 +105,9 @@ public struct TouchArbiter<ID: Hashable> {
     for (p, t) in samples {
       tracks[i].points.append(p)
       let start = tracks[i].start
-      if hypot(p.x - start.x, p.y - start.y) > Self.swipeDistance * unitWidth { tracks[i].travelled = true }
+      let dist = hypot(p.x - start.x, p.y - start.y)
+      if dist > tracks[i].maxTravel { tracks[i].maxTravel = dist }
+      if dist > Self.swipeDistance * unitWidth { tracks[i].travelled = true }
       if tracks[i].mode == .tap, tracks[i].canSwipe, startsSwipe(tracks[i], at: p, time: t) {
         tracks[i].mode = .swiping
         events.append(.swipeStarted(touch: id))
@@ -100,10 +119,13 @@ public struct TouchArbiter<ID: Hashable> {
   private func startsSwipe(_ track: Track, at p: CGPoint, time: TimeInterval) -> Bool {
     guard tracks.count == 1 else { return false }
     let travelled = hypot(p.x - track.start.x, p.y - track.start.y)
+    let elapsed = time - track.began
     let base = Self.swipeDistance * unitWidth
     // a tap typed shortly before this finger landed, or by another finger while it was down
-    guard let lastTap, lastTap > track.began - Self.fastTypingWindow else { return travelled > base }
-    let elapsed = time - track.began
+    guard let lastTap, lastTap > track.began - Self.fastTypingWindow else {
+      if travelled > Self.swipeCommitDistance * unitWidth { return elapsed >= Self.fastTypingTime.to }
+      return travelled > base && elapsed >= Self.minSwipeTime
+    }
     let decay = max(0, 1 - elapsed / Self.fastTypingDecay)
     let distance = base + (Self.fastTypingDistance * unitWidth - base) * decay
     let (from, to) = Self.fastTypingTime
@@ -146,9 +168,9 @@ public struct TouchArbiter<ID: Hashable> {
     case .tap, .press:
       events.append(.tapped(track.key, at: p, touch: id))
       // return and tab type too, though another finger lifting never types them early
-      if track.mode == .tap || track.key.action == .returnKey || track.key.action == .tab { lastTap = time }
+      if track.mode == .tap || track.key.action == .returnKey || track.key.action == .tab { lastTap = max(lastTap ?? time, time) }
     case .swiping: events.append(.swiped(track.points + [p], touch: id))
-    case .held: if track.holdTypes { lastTap = time }  // the view types the alternative
+    case .held: if track.holdTypes { lastTap = max(lastTap ?? time, time) }  // the view types the alternative
     case .spent: break
     }
     tracks.removeAll { $0.id == id }
@@ -160,9 +182,14 @@ public struct TouchArbiter<ID: Hashable> {
     tracks.removeAll { $0.id == id }
   }
 
+  /// Drops every tracked finger (e.g. when the key view hides or disappears without a system cancel).
+  public mutating func cancelAll() {
+    tracks.removeAll()
+  }
+
   private mutating func release(_ i: Int, at p: CGPoint, time: TimeInterval) -> [Event] {
     tracks[i].mode = .spent
-    lastTap = time
+    lastTap = max(lastTap ?? time, time)
     return [.tapped(tracks[i].key, at: p, touch: tracks[i].id)]
   }
 }
